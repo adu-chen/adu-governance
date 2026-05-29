@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Local Binder workspace databases
+.binder/
+
+# Claude Code local settings (machine-specific)
+.claude/settings.local.json
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Generated ADUS output is project-specific
+ADUS.md
