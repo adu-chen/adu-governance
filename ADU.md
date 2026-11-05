@@ -545,10 +545,13 @@ generate_adus.mjs 的注册表生成功能失效。
 rule_id: BR-TF-STATE-001
 主链路: CHAIN-TASK-CREATE
 域: STATE
-registry_status: generated
 -->
 任务创建时状态必须为 draft。
 ```
+
+注：registry_status 由 generate_adus.mjs 派生并写入 ADUS.md 规则注册表，
+不在 `<!-- RULE -->` 标注块中手写。规则生命周期（generated / registered /
+superseded）的权威值见 §3.3，由脚本管理。
 
 错误格式示例（禁止）：
 
@@ -578,10 +581,15 @@ rule_id: BR-[模块]-[域]-[序号]
 chain_id: [链路 ID]
 主责模块: [模块编码]
 status: active
+risk_tier: normal
 -->
 ```
 
-status 默认为 active，废弃时改为 superseded。
+status 合法值：active（默认）| planned（尚未实现，豁免 CHAIN_ENTRY_UNANNOTATED 检测）| superseded（废弃）。
+
+risk_tier（可选）合法值：P0 | P1 | normal（默认）。
+  P0 为高风险关键链路，P1 为次高风险链路，normal 为普通链路。
+  用于 §5.5 日志覆盖分级；项目可由 APC 统一声明关键链路的 risk_tier。缺省视为 normal。
 
 链路权威源说明：
   `<!-- CHAIN -->` 标注块是链路的唯一事实来源。
@@ -658,7 +666,7 @@ term_id 规则：
 | 类型 | 级别 | 触发条件 |
 |------|------|---------|
 | TERM_UNREGISTERED | 硬错误 | @GOV 的 term_ref 指向不存在的 TERM ID |
-| TERM_DUPLICATE | 硬错误 | chains 有交集的两个 TERM，zh 或 en 相同但 term_id 不同 |
+| TERM_DUPLICATE | 硬错误 | 两种触发：①同一 term_id 被注册多次（字面冲突）；②chains 有交集的两个 TERM，zh 或 en 相同但 term_id 不同（语义冲突） |
 | TERM_ORPHAN | warning | TERM 已注册但无任何 @GOV 的 term_ref 引用（豁免：term_ref 是可选字段，历史代码和未标注块不纳入统计；仅当项目已全量完成 @GOV 标注时此 warning 有意义） |
 
 **REQ 标注块（需求层规则）：**
@@ -739,7 +747,7 @@ status 语义：
 
 REQ_MAP 与 ADUS 协同：
   generate_adus 可从 `<!-- REQ_MAP -->` 标注块生成需求映射表。
-  audit 可检查 target_id 是否存在于已注册 RULE / CHAIN / CONSTRAINT。
+  audit 可检查 target_id 是否存在于已注册 RULE / CHAIN / CONSTRAINT。（enforcement: deferred — 当前引擎未实现该校验）
   候选映射不得被运行时代码 @GOV 引用。
 
 **STATE_MACHINE 标注块（可选状态机索引）：**
@@ -988,10 +996,12 @@ registry_status=superseded 的规则不得出现在 rules 字段或 codes 字段
 
 ```
 term_ref: TERM-[链路缩写]-[三位序号]
+term_ref: TERM-[链路缩写]-[三位序号], TERM-[链路缩写]-[三位序号]
 ```
 
 规则：
   term_ref 指向的 TERM ID 必须已在 ADUS.md 术语注册表中登记（TERM_UNREGISTERED 为硬错误）
+  一个代码块涉及多个核心概念时，可用逗号分隔列出多个 TERM ID，audit 逐个校验
   新代码涉及已注册 TERM 的核心概念时建议填写
   不强制回填历史代码
   可为空，不填写不报错，但 TERM_ORPHAN 的检测覆盖率会降低
@@ -1065,6 +1075,25 @@ term_ref: TERM-[链路缩写]-[三位序号]
 9. 满足 UTIL 全部四个条件？→ UTIL
 10. 其他 → RB
 ```
+
+**@GOV 强制标注范围（mandatory scope）：**
+
+并非所有导出符号都必须有 @GOV。强制层级如下：
+
+强制（缺失即 error）：
+  - 任一已实现 CHAIN 的入口块缺少 `@GOV chain=` 引用 → `CHAIN_ENTRY_UNANNOTATED`（见 §4.5）。
+
+应当标注（缺失为 warning，由 triage 裁决，不阻断交付）：
+  - 承载业务规则或副作用的导出可执行块（GUARD / EFFECT / RB / API / IO / QUERY）。
+  - 缺失时 audit 报 `BLOCK_UNANNOTATED` warning（见 §5.1），在 triage 中分类处理。
+
+不要求 @GOV：
+  - 纯展示型 UI 组件：无业务规则、无副作用、仅依据 props 渲染。
+  - 情况二薄包装函数：由被委托块的 @GOV 覆盖（见 §4.5）。
+  - 纯类型定义（DATA）可按需标注，不强制。
+
+人类可对特定改动明确豁免 @GOV 标注或轻量化治理流程；
+豁免须记入 triage 报告或 Task Runtime Report 的 `unresolved_items`，不得隐式省略。
 
 ### 4.4 codes 字段：复合映射 ID 规范
 
@@ -1169,13 +1198,17 @@ UTIL：   0 条（永远）
 
 **链路入口强制标注规则（CHAIN_ENTRY_UNANNOTATED）：**
 
-ADUS 链路注册表中每条 CHAIN 的入口函数，必须有 `@GOV` 且 `chain=` 字段引用该链路 ID。
+每条已实现的 CHAIN 必须至少有一个代码 `@GOV` 块以 `chain=` 字段引用该链路 ID，
+否则视为链路入口未标注。
 
-audit 脚本交叉比对 ADUS 链路条目与代码 @GOV 标注：
-  若链路入口函数存在于代码中但无 `@GOV`，报 `CHAIN_ENTRY_UNANNOTATED` error。
-  若链路入口函数存在但 @GOV 中无 `chain=` 引用该链路，报 `CHAIN_ENTRY_UNANNOTATED` warning。
+audit 脚本交叉比对 CHAIN 注册条目与代码 @GOV 标注：
+  当前引擎实现「覆盖式」检测：某条 CHAIN 无任何 `@GOV` 块以 `chain=` 引用时，
+  报 `CHAIN_ENTRY_UNANNOTATED` error。
+  入口函数粒度的区分（入口函数存在但无 @GOV / 存在但无 chain= 引用 → warning）
+  尚未在引擎实现，属 deferred 检测项。
 
-豁免：链路注册表中标注为 `status: planned` 的链路不纳入检测。
+豁免：链路注册表中标注为 `status: planned`（尚未实现）或 `status: superseded`（已废弃）
+的链路不纳入检测。
 
 ### 4.6 boundary 字段规范
 
@@ -1264,7 +1297,7 @@ BOUNDARY_ABSTRACT 说明：
 DELEGATE_ABSTRACT 说明：
   `delegate=` 必须是当前块实际调用的直接下游标识符（函数名、服务名、状态机实例名）。
   不得填写架构层描述词（如状态机类型名、模块名、概念名）。
-  audit 脚本检测 delegate= 值是否为已知业务标识符，无法验证时报 DELEGATE_ABSTRACT warning。
+  audit 脚本检测 delegate= 值是否为已知业务标识符，无法验证时报 DELEGATE_ABSTRACT warning。（enforcement: deferred — 当前引擎未实现该检测）
   正确示例：`delegate=agentService.sendMessage | delegate=editorMachine`（实例引用）
   错误示例：`delegate=四个状态机`、`delegate=state machines`（触发 DELEGATE_ABSTRACT）
 
@@ -1517,7 +1550,7 @@ codes:          [代码块 codes 值]
 
 日志不标注 @GOV，通过链路覆盖率要求管理。
 
-**P0/P1 链路**（高风险，低频）：
+**risk_tier=P0 / P1 链路**（高风险，低频；risk_tier 在 CHAIN 标注块声明，见 §3.2）：
   入口点必须有一条 debug 日志
   出口点必须有一条 debug 日志
   每条错误流路径必须有一条 debug 日志
@@ -1568,7 +1601,7 @@ ADUS 链路注册表中每条链路必须有 `integration_test` 字段，不允�
   `[测试文件路径]::[测试名称]`   — 已有集成测试，路径可验证
   `deferred: phase-N`             — 当前阶段有意推迟，N 为预计阶段编号
 
-audit 检测规则：
+audit 检测规则（enforcement: deferred — 当前引擎未实现 CHAIN_INTEGRATION_TEST_MISSING 检测）：
   `integration_test` 字段缺失或为空 → 报 `CHAIN_INTEGRATION_TEST_MISSING` warning
   `deferred` 值存在 → 通过 audit，但在 audit 报告中列出所有 deferred 条目供人类确认优先级
 
@@ -1768,3 +1801,6 @@ Issue Trace 完成后，必须产出文件范围结论，作为 ADP Scope Lock �
 | 2026-05-22 | v1.16 | §5.1 新增 audit 正空间/负空间双扫描模式定义（两者均为必须执行项）；§5.7 补充语义审计触发点（VALIDATING 阶段必须消费 semantic_review_candidates，不得静默跳过）；§5.6 新增链路集成测试声明规范（integration_test 字段必填，deferred 为合法推迟声明，缺失报 CHAIN_INTEGRATION_TEST_MISSING） |
 | 2026-05-22 | v1.17 | §1.2 补充 APC 可定义阶段一子阶段门禁；新增 §2.6 APC 项目覆盖机制；§3.2 新增 REQ、REQ_MAP 和可选 STATE_MACHINE 标注块及 ADUS 协同说明 |
 | 2026-05-23 | v1.18 | §1.2 阶段二完成标准：「扫描脚本无 P0/P1 违规」改为「audit 无 CHAIN_ENTRY_UNANNOTATED error 或其他 error 级违规」（P0/P1 audit 分级未在 ADU 定义） |
+| 2026-06-09 | v1.19 | §3.2 TERM_DUPLICATE 触发条件补充 term_id 字面冲突（同一 term_id 注册多次）；§4.2 term_ref 字段支持逗号分隔多 TERM ID，audit 逐个校验（同步引擎能力） |
+| 2026-06-09 | v1.20 | 自审计修正：§3.2 CHAIN status 枚举补全 planned；§3.2 RULE 示例移除手写 registry_status 并加派生说明；§3.2 CHAIN 新增可选 risk_tier 字段，§5.5 日志分级由「P0/P1 链路」改为引用 risk_tier；§3.2 REQ_MAP、§4.6 DELEGATE_ABSTRACT、§5.6 CHAIN_INTEGRATION_TEST_MISSING 标注 enforcement: deferred（规范声明对齐引擎现状） |
+| 2026-06-09 | v1.21 | 结构性减负：§4.3 新增「@GOV 强制标注范围」分层（强制=CHAIN 入口 error / 应当=业务可执行块 BLOCK_UNANNOTATED warning / 不要求=纯展示组件、薄包装、纯类型），明确人类可显式豁免须留痕；§4.5 CHAIN_ENTRY_UNANNOTATED 改述为引擎已实现的覆盖式检测、入口函数粒度标 deferred，superseded 链路加入豁免 |

@@ -31,6 +31,7 @@ CLAUDE.md 负责调用 ADP。ADU 是 ADP 的静态规则上游。
 
 ```
 CODE_CHANGE          修改业务代码或已有 @GOV 覆盖的代码
+CODE_CHANGE_MINOR    满足 §1.2 全部客观判据的小型代码修改（轻量路径）
 GOVERNANCE_CHANGE    修改治理标注、triage、规则引用或治理文档
 DOC_ONLY             只修改普通文档，不修改代码
 TEST_ONLY            只修改测试文件
@@ -39,8 +40,9 @@ INDEX_ONLY           只刷新 ADUS.md 或运行生成/审计脚本
 
 判定规则：
 - 任务实际内容超出当前 task_type 时，必须停止并重新判定 task_type。
-- 同时涉及多类任务时，按约束更强的类型执行：`CODE_CHANGE` > `GOVERNANCE_CHANGE` > `TEST_ONLY` / `DOC_ONLY` / `INDEX_ONLY`。
+- 同时涉及多类任务时，按约束更强的类型执行：`CODE_CHANGE` > `CODE_CHANGE_MINOR` > `GOVERNANCE_CHANGE` > `TEST_ONLY` / `DOC_ONLY` / `INDEX_ONLY`。
 - `CODE_CHANGE` 默认需要 Issue Trace 和 Scope Lock。
+- `CODE_CHANGE_MINOR` 走 §1.2 轻量路径：不要求完整 Issue Trace 与人类 confirmation，但仍受轻量 Scope 声明与最小验证约束。
 - `DOC_ONLY`、`TEST_ONLY`、`INDEX_ONLY` 使用隐式 Scope，不需要 Issue Trace。
 
 ### 1.1 治理阶段
@@ -63,6 +65,38 @@ NONE             无法判断或不适用
 - `TEST_ONLY` 通常对应 IMPLEMENTATION 或 VALIDATION。
 - `INDEX_ONLY` 通常对应 VALIDATION。
 - 无法判断治理阶段且阶段会影响门禁时，触发 `SC-05 AMBIGUOUS_TASK`。
+- `CODE_CHANGE_MINOR` 通常对应 IMPLEMENTATION 或 VALIDATION（修复完善阶段）。
+
+### 1.2 变更比例原则
+
+治理开销必须与变更的风险和规模成比例。
+小型修复套用完整 `CODE_CHANGE` 仪式（完整 Issue Trace + 人类 confirmation）会产生
+与收益不匹配的开销，反而诱发对治理流程的整体绕过。为此定义轻量路径与会话内快速通道。
+轻量不等于无治理：判据、轻量 Scope 声明和最小验证仍然强制。
+
+**CODE_CHANGE_MINOR 客观判据（必须全部满足，任一不满足即升级为 CODE_CHANGE）：**
+
+1. 改动落在单一已存在文件，或一组已属于同一已确认 Scope 的文件内
+2. 不新增导出符号（exported function / class / component），不新增 @GOV 块
+3. 不新增或修改任一 RULE / CHAIN / CONSTRAINT / TERM 静态定义
+4. 不改变已有 @GOV 块的 boundary 语义（in / out / effect / does_not 承载实体不变）
+5. 不引入新的业务规则判断，改动落在既有规则与链路覆盖范围内
+6. 不触及治理文件（ADU.md / ADP.md / CLAUDE.md / ADUS.md / APC / governance.config.json）
+
+判据由客观事实判定，不由 AI 主观裁量"是否够小"。存疑时按 `CODE_CHANGE` 处理。
+
+**CODE_CHANGE_MINOR 轻量流程：**
+- 不要求完整 Issue Trace，也不要求人类 confirmation 门禁
+- 仍必须：用一句话声明改动文件与意图（轻量 Scope 声明）；
+  进入 `VALIDATING` 时运行相关测试与 `npm run governance:audit`
+- audit 出现 error 级违规 → 回到 `PATCHING` 或按对应 Stop Condition 处理
+- 输出 §6.1 紧凑版 Runtime Report
+
+**会话内快速通道（in-session fast-path）：**
+- 同一会话已对某 Scope 完成 Issue Trace 且 `confirmation: YES` 后，
+  在该 `allowed_files` 范围内的后续迭代修改不重复进入 INTAKE、不重新执行 Issue Trace
+- 改动超出 `allowed_files` → 按 §3.3 Scope 扩展处理
+- 范围未变但需要新增静态定义（RULE / CHAIN / TERM 等）→ 仍触发对应 Stop Condition
 
 ---
 
@@ -100,6 +134,10 @@ BLOCKED -> ABANDONED（人类终止）
 
 `CODE_CHANGE` 必须先执行 Issue Trace。Issue Trace 的内容和触发判断见 ADU.md §6。
 
+`CODE_CHANGE_MINOR`（§1.2）不执行完整 Issue Trace，使用轻量 Scope 声明：
+一句话列出改动文件与意图，无须人类 confirmation。一旦任一 §1.2 判据被打破，
+立即升级为 `CODE_CHANGE` 并回到本节执行完整 Issue Trace 与 Scope Lock。
+
 进入 `SCOPED` 前必须执行 Phase Gate Check。
 Phase Gate Check 不新增 ADP 状态，但属于 INTAKE 到 SCOPED 的必经检查。
 
@@ -117,9 +155,13 @@ Phase Gate Check 失败时，进入 `BLOCKED`。
 在 Issue Trace 完成、进入 Scope Lock 之前，必须确认：
 
 1. 任务描述或涉及的设计文档中是否出现 ADUS 术语注册表之外的业务名词
-2. 若出现且满足 TERM 注册条件（跨 session 容易漂移、代码中有实体承载、命名混乱会导致规则判断错误）：
-   → 必须先在设计文档 Terminology Registry 添加 `<!-- TERM -->` 块
-   → 运行 `npm run governance:generate` 刷新 ADUS 后再继续
+2. 若出现且满足 TERM 注册条件（跨 session 容易漂移、代码中有实体承载、命名混乱会导致规则判断错误），按是否实际引用分两档处理：
+   → 硬阻断档（本次代码将用 `@GOV term_ref` 实际引用该未注册术语）：
+     必须先在设计文档 Terminology Registry 添加 `<!-- TERM -->` 块，
+     运行 `npm run governance:generate` 刷新 ADUS 后再继续；未注册即 `SC-02`（TERM_UNREGISTERED）。
+   → 非阻断档（仅在文字/命名中提及，代码不写 term_ref 引用）：
+     不阻断本次任务，将"建议注册的候选术语"写入 Task Runtime Report 的 `unresolved_items`，
+     与 CLAUDE.md §12 新概念软提示一致。
 3. 若已注册 → 后续生成代码时使用正式 en 名称，不使用 forbidden 列表中的别名
 4. 新增 exported type / interface / class / enum 时，检查名称是否在 ADUS 术语注册表中
    → 不在注册表中 → 判断是否需要注册 TERM，或确认是技术实现词汇不需注册
@@ -139,6 +181,29 @@ scope_reason: [一句话说明范围依据]
 `confirmation: PENDING` 时不得修改文件。
 `confirmation: YES` 后只能修改 allowed_files。
 `confirmation` 字段只能由人类将 PENDING 改为 YES，AI 不得自行修改。
+
+**编辑时刻强制（可选钩子）：**
+
+`scripts/scope_lock_guard.mjs` 作为 Claude Code PreToolUse 钩子（`.claude/settings.json` 中按
+`Edit|Write|MultiEdit` 匹配），在每次写文件前强制 Scope Lock。它读取项目根的
+`.governance/active_scope.json`——Scope Lock 块的机器可读镜像：
+
+```json
+{
+  "task_type": "CODE_CHANGE",
+  "allowed_files": ["src/foo.ts"],
+  "forbidden_files": ["src/baz.ts"],
+  "confirmation": "PENDING | YES",
+  "scope_reason": "一句话说明范围依据"
+}
+```
+
+行为：
+- 文件不存在（无活跃 Scope Lock）→ 放行，不干扰隐式 Scope 与 `CODE_CHANGE_MINOR`。
+- `confirmation` 非 `YES` → 阻断所有文件编辑。
+- 目标文件不在 `allowed_files` 或命中 `forbidden_files` → 阻断（SC-01）。
+
+`CODE_CHANGE` 建立 Scope Lock 时应同步写入该文件，`confirmation` 字段同样只能由人类改为 `YES`。
 
 ### 3.2 隐式 Scope
 
@@ -171,7 +236,7 @@ Stop Condition 触发时，任务进入 `BLOCKED`。
 | 编号 | 名称 | 触发条件 | 解除方式 |
 |------|------|----------|----------|
 | SC-01 | SCOPE_VIOLATION | 需要修改 Scope 外文件 | 人类确认扩展 Scope |
-| SC-02 | MISSING_STATIC_RULE | 缺少 ADU 定义的规则、链路、模块、triage 判断，或代码/文档中出现未在 ADUS 术语注册表登记的业务核心名词（TERM_UNREGISTERED） | 人类补充静态定义或确认处理方式 |
+| SC-02 | MISSING_STATIC_RULE | 缺少 ADU 定义的规则、链路、模块、triage 判断；或代码 @GOV 以 `term_ref` 实际引用了未在 ADUS 术语注册表登记的 TERM（TERM_UNREGISTERED）。仅在文字/命名中提及未注册名词、代码未写 term_ref 引用的，不触发本条，按 §3.1 非阻断档记入 unresolved_items | 人类补充静态定义或确认处理方式 |
 | SC-03 | DESIGN_CODE_CONFLICT | 设计文档与代码实现冲突，AI 无法裁决 | 人类裁决设计或代码哪个需要修改 |
 | SC-04 | VALIDATION_BLOCKED | 测试、审计或生成无法通过，且当前 Scope 内无法修复 | 人类确认扩展 Scope、接受风险或调整任务 |
 | SC-05 | AMBIGUOUS_TASK | 任务目标、范围或验收标准无法确定 | 人类澄清任务 |
@@ -191,6 +256,7 @@ ADU 中的 `RULE_MISSING`、`NEEDS_HUMAN_DECISION` 等治理分类，是 Stop Co
 | task_type | 最小验证 |
 |-----------|----------|
 | CODE_CHANGE | 运行相关测试；运行 `npm run governance:audit`；若本次修改了设计文档标注块（RULE / CHAIN / MODULE / TERM / CONSTRAINT），必须先运行 `npm run governance:generate` 再运行 audit；若本次涉及规则有 `semantic_review_candidates` 标记，必须执行 AI 语义比对（ADU.md §5.7），结论写入 Task Runtime Report |
+| CODE_CHANGE_MINOR | 运行相关测试；运行 `npm run governance:audit`。按 §1.2 判据不应新增标注块或静态定义，故无须 generate；若 audit 出现 error 级违规，回到 PATCHING 或升级为 CODE_CHANGE |
 | GOVERNANCE_CHANGE | 运行 `npm run governance:audit`；若本次修改了设计文档标注块，必须先运行 `npm run governance:generate` 再运行 audit |
 | TEST_ONLY | 运行相关测试 |
 | DOC_ONLY | 检查文档头、引用关系和变更记录 |
@@ -269,6 +335,29 @@ unresolved_items:
 
 若 `stop_conditions` 存在未解除项，`final_state` 必须是 `BLOCKED`。
 
+### 6.1 紧凑版 Runtime Report
+
+`CODE_CHANGE_MINOR` 及隐式 Scope 任务（DOC_ONLY / TEST_ONLY / INDEX_ONLY）
+可输出紧凑版，省略 phase_gate / mapping_chain / scope / recovery 等对小型变更冗余的字段：
+
+```markdown
+## Task Runtime Report — [任务简述]
+
+task_type: [CODE_CHANGE_MINOR | DOC_ONLY | TEST_ONLY | INDEX_ONLY]
+final_state: [READY | BLOCKED]
+changed_files:
+  - [文件路径] # [简述]
+validation:
+  - [命令或检查项] # [passed | failed | skipped]
+unresolved_items:
+  - [无 | 等待人类处理的非阻断事项]
+```
+
+适用条件：
+- 仅当任务满足 `CODE_CHANGE_MINOR` 客观判据（§1.2）或属于隐式 Scope 任务时可用。
+- 一旦触发任一 Stop Condition，或升级为完整 `CODE_CHANGE`，必须改用 §6 完整报告。
+- `final_state` 为 `BLOCKED` 时，紧凑版必须补充 `stop_conditions` 字段说明阻断项。
+
 ---
 
 ## 7. 交接点
@@ -292,3 +381,6 @@ unresolved_items:
 | 2026-05-22 | v0.4 | §3.1 补充 confirmation 字段只能由人类修改；§4 SC-02 扩展触发条件覆盖 TERM_UNREGISTERED；§5 将「必要时运行 generate」改为明确触发条件（修改了设计文档标注块时必须运行） |
 | 2026-05-22 | v0.5 | §5 CODE_CHANGE 验证项补充语义审计触发条件：涉及规则有 semantic_review_candidates 标记时必须执行 AI 语义比对并将结论写入 Task Runtime Report |
 | 2026-05-22 | v0.6 | 新增 governance_phase、Phase Gate Check、SC-06/SC-07、阶段化补充验证、越级请求处理和 Task Runtime Report 最小阶段门禁字段 |
+| 2026-06-09 | v0.7 | 自审计修正：§3.1 TERM 前置门禁拆分硬阻断档（代码实际写 term_ref 引用）与非阻断档（仅提及，记入 unresolved_items）；§4 SC-02 触发口径收窄为 term_ref 实际引用未注册 TERM，与 CLAUDE.md §8 软提示对齐 |
+| 2026-06-09 | v0.8 | 结构性减负：§1 新增 CODE_CHANGE_MINOR 任务类型；新增 §1.2 变更比例原则（六条客观判据 + 轻量流程 + 会话内快速通道）；§3.1 补充 MINOR 轻量 Scope 声明；§5 验证表新增 CODE_CHANGE_MINOR 行；新增 §6.1 紧凑版 Runtime Report |
+| 2026-06-09 | v0.9 | 编辑时刻强制：§3.1 新增 PreToolUse 钩子说明与 `.governance/active_scope.json`（Scope Lock 机器可读镜像）schema，对应 scripts/scope_lock_guard.mjs 与 .claude/settings.json 钩子配置 |
