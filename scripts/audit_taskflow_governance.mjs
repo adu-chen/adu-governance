@@ -181,6 +181,41 @@ function sectionHasText(content, heading) {
   return section.split('\n').map(l => l.trim()).some(l => l && !l.startsWith('<!--'));
 }
 
+// ADP §3.1 Scope Lock 块解析（围栏代码块，含 task_type 与 confirmation 字段）
+function parseScopeLockBlock(content) {
+  const fenceRe = /```[\w-]*\n([\s\S]*?)```/g;
+  let m;
+  while ((m = fenceRe.exec(content)) !== null) {
+    const body = m[1];
+    if (/^\s*task_type\s*:/m.test(body) && /^\s*confirmation\s*:/m.test(body)) return body;
+  }
+  return null;
+}
+
+function parseScopeLockList(body, key) {
+  const out = [];
+  let capturing = false;
+  for (const line of body.split('\n')) {
+    if (new RegExp(`^\\s*${key}\\s*:`).test(line)) { capturing = true; continue; }
+    if (!capturing) continue;
+    if (/^\s*-\s+/.test(line)) {
+      let item = line.replace(/^\s*-\s+/, '');
+      const hash = item.indexOf('#');
+      if (hash !== -1) item = item.slice(0, hash);
+      item = item.trim();
+      if (item) out.push(item);
+    } else if (/^\s*[\w-]+\s*:/.test(line)) {
+      capturing = false; // 下一个顶层字段
+    }
+  }
+  return out;
+}
+
+function parseScopeLockField(body, key) {
+  const m = new RegExp(`^\\s*${key}\\s*:\\s*(.*)$`, 'm').exec(body);
+  return m ? m[1].trim() : null;
+}
+
 function getChangedFiles() {
   const output = execFileSync('git', ['status', '--short'], { cwd: ROOT, encoding: 'utf8' });
   return output.split('\n').map(l => l.trimEnd()).filter(Boolean).map(l => {
@@ -206,13 +241,24 @@ function runIssueScopeAudit(relativeIssuePath) {
   if (!fileExists(relativeIssuePath)) { addFinding('OWNER_MISSING', 'Issue Trace file does not exist', { issue: relativeIssuePath }); return; }
 
   const issueContent = readText(relativeIssuePath);
-  const allowedFiles = extractIssueList(issueContent, 'Allowed Files');
-  const forbiddenFiles = extractIssueList(issueContent, 'Forbidden Files');
+
+  // 优先解析 ADP §3.1 Scope Lock 块；缺失时回退到旧版英文标题（向后兼容）
+  const scopeBlock = parseScopeLockBlock(issueContent);
+  let allowedFiles, forbiddenFiles, confirmation;
+  if (scopeBlock) {
+    allowedFiles = parseScopeLockList(scopeBlock, 'allowed_files');
+    forbiddenFiles = parseScopeLockList(scopeBlock, 'forbidden_files');
+    confirmation = (parseScopeLockField(scopeBlock, 'confirmation') || '').toUpperCase();
+  } else {
+    allowedFiles = extractIssueList(issueContent, 'Allowed Files');
+    forbiddenFiles = extractIssueList(issueContent, 'Forbidden Files');
+    confirmation = 'YES'; // 旧版无 confirmation 门禁，视为已确认
+  }
   const changedFiles = getChangedFiles();
   const malformedFields = [];
 
-  if (allowedFiles.length === 0) malformedFields.push('Allowed Files');
-  if (forbiddenFiles.length === 0) malformedFields.push('Forbidden Files');
+  if (allowedFiles.length === 0) malformedFields.push('allowed_files');
+  if (forbiddenFiles.length === 0) malformedFields.push('forbidden_files');
   if (!sectionHasText(issueContent, 'Expected Behavior')) malformedFields.push('Expected Behavior');
   if (!sectionHasText(issueContent, 'Validation Commands')) malformedFields.push('Validation Commands');
 
@@ -220,6 +266,12 @@ function runIssueScopeAudit(relativeIssuePath) {
     addFinding('ISSUE_TRACE_MALFORMED', 'Issue Trace is missing a required non-empty section', { issue: relativeIssuePath, field });
   }
   addCheck({ name: 'Issue Trace structure', status: malformedFields.length === 0 ? 'passed' : 'failed', issue: relativeIssuePath, malformed_fields: malformedFields });
+
+  // confirmation 必须为 YES 才允许文件改动（ADP §3.1：PENDING 时不得修改文件）
+  if (confirmation !== 'YES' && changedFiles.length > 0) {
+    addFinding('SCOPE_LOCK_UNCONFIRMED', 'Scope Lock confirmation is not YES but files were changed', { issue: relativeIssuePath, confirmation: confirmation || null, changed_files: changedFiles.length });
+  }
+  addCheck({ name: 'Scope Lock confirmation', status: confirmation === 'YES' ? 'passed' : (changedFiles.length === 0 ? 'passed' : 'failed'), confirmation: confirmation || null });
 
   for (const file of changedFiles) {
     const isForbidden = matchesAny(file, forbiddenFiles);
@@ -304,6 +356,7 @@ const docFiles = collectFiles(docDir, f =>
 const annotationBlocks = docFiles.flatMap(parseAnnotationBlocks);
 const rules = new Set();
 const chains = new Set();
+const chainStatus = new Map(); // chain_id -> status（active | planned | superseded）
 const modules = new Set();
 const constraints = new Set();
 
@@ -318,7 +371,7 @@ for (const block of annotationBlocks) {
   }
   if (block.kind === 'CHAIN') {
     const id = block.fields['chain_id'];
-    if (id) chains.add(id);
+    if (id) { chains.add(id); chainStatus.set(id, (block.fields['status'] || 'active').trim()); }
     if (!getField(block.fields, 'chain_id')) addFinding('OWNER_MISSING', 'CHAIN block missing chain_id', { file: block.file, line: block.line });
     if (!getField(block.fields, '主责模块', 'owner_module')) addFinding('OWNER_MISSING', 'CHAIN block missing 主责模块/owner_module', { file: block.file, line: block.line });
     if (!getField(block.fields, 'status')) addFinding('OWNER_MISSING', 'CHAIN block missing status', { file: block.file, line: block.line });
@@ -381,7 +434,11 @@ for (const ruleId of rules) {
   if (!referencedRules.has(ruleId)) addFinding('OWNER_MISSING', 'RULE not referenced by any @GOV block', { rule: ruleId });
 }
 for (const chainId of chains) {
-  if (!referencedChains.has(chainId)) addFinding('OWNER_MISSING', 'CHAIN not referenced by any @GOV block', { chain: chainId });
+  if (referencedChains.has(chainId)) continue;
+  const status = chainStatus.get(chainId) || 'active';
+  // planned 尚未实现、superseded 已废弃，均豁免入口标注检测（ADU §3.2）
+  if (status === 'planned' || status === 'superseded') continue;
+  addFinding('CHAIN_ENTRY_UNANNOTATED', 'CHAIN has no @GOV block referencing it (chain entry not annotated)', { chain: chainId, status });
 }
 
 addCheck({
@@ -425,6 +482,13 @@ for (const block of annotationBlocks) {
   if (!en)     addTermFinding('OWNER_MISSING', 'TERM block missing en',      { file: block.file, line: block.line, term_id: termId });
   if (!chains) addTermFinding('OWNER_MISSING', 'TERM block missing chains',  { file: block.file, line: block.line, term_id: termId });
 
+  if (termMap.has(termId)) {
+    addTermFinding('TERM_DUPLICATE', `TERM term_id="${termId}" duplicated`, {
+      term_id: termId,
+      file_1: termMap.get(termId).file,
+      file_2: block.file,
+    });
+  }
   termMap.set(termId, { zh, en, chains, forbidden, file: block.file });
 
   // TERM_DUPLICATE: same en 或 zh 且 chains 有交集
@@ -453,12 +517,14 @@ for (const block of annotationBlocks) {
 const referencedTermIds = new Set();
 for (const block of govBlocks) {
   if (block.fields.term_ref) {
-    const termId = block.fields.term_ref.trim();
-    referencedTermIds.add(termId);
-    if (!termMap.has(termId)) {
-      addTermFinding('TERM_UNREGISTERED', '@GOV term_ref points to unregistered TERM', {
-        file: block.file, line: block.line, term_ref: termId,
-      });
+    // term_ref may list multiple IDs separated by commas — split before lookup.
+    for (const termId of splitCsv(block.fields.term_ref)) {
+      referencedTermIds.add(termId);
+      if (!termMap.has(termId)) {
+        addTermFinding('TERM_UNREGISTERED', '@GOV term_ref points to unregistered TERM', {
+          file: block.file, line: block.line, term_ref: termId,
+        });
+      }
     }
   }
 }
@@ -532,6 +598,44 @@ addCheck({
   note: 'Review candidates manually — may be legitimate new concepts or naming drift',
 });
 
+// ── BLOCK_UNANNOTATED 负空间扫描 ──────────────────────────────────────────
+// 扫描 src 导出的可执行符号（function / 箭头函数 const / class），
+// 上方缺少 @GOV 块且未在 triage 记录中登记 → 记为警告（启发式，不阻断）。
+const triageFiles = collectFiles(docDir, f => basename(f).endsWith('_triage.md'));
+const triageText = triageFiles.map(readText).join('\n');
+
+const EXPORT_FN_RE = /^export\s+(?:default\s+)?(?:async\s+)?function\s+(\w+)/;
+const EXPORT_CLASS_RE = /^export\s+(?:default\s+)?(?:abstract\s+)?class\s+(\w+)/;
+const EXPORT_CONST_FN_RE = /^export\s+const\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]*?)?=>|[A-Za-z_$][\w$]*\s*=>)/;
+const blockUnannotated = [];
+
+for (const file of sourceFiles) {
+  if (/\.(test|spec)\.tsx?$/.test(file)) continue;
+  const lines = readText(file).split('\n');
+  const govEndLines = [];
+  let inGovScan = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (!inGovScan && lines[i].includes('@GOV')) inGovScan = true;
+    else if (inGovScan && lines[i].includes('*/')) { govEndLines.push(i); inGovScan = false; }
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const m = EXPORT_FN_RE.exec(lines[i]) || EXPORT_CLASS_RE.exec(lines[i]) || EXPORT_CONST_FN_RE.exec(lines[i]);
+    if (!m) continue;
+    const name = m[1];
+    if (!name) continue;
+    const annotated = govEndLines.some(e => e < i && i - e <= 5); // 上方 5 行内有 @GOV 块结束
+    if (annotated) continue;
+    if (triageText.includes(name) || triageText.includes(basename(file))) continue; // triage 登记豁免
+    blockUnannotated.push({ file, line: i + 1, symbol: name });
+  }
+}
+addCheck({
+  name: 'BLOCK_UNANNOTATED scan',
+  status: 'passed', // 警告级，不阻断（负空间扫描存在启发式误报）
+  unannotated: blockUnannotated.length,
+  note: blockUnannotated.length > 0 ? '导出的可执行符号缺少 @GOV 标注，复核应补标注或在 triage 中登记' : undefined,
+});
+
 // ── AI 语义审计候选列表 ────────────────────────────────────────────────────
 const semanticReviewCandidates = govBlocks
   .filter(b => splitCsv(b.fields.rules).length > 0 && b.fields.boundary && b.fields.boundary.trim())
@@ -556,6 +660,7 @@ const result = {
   term_findings,
   semantic_review_candidates: semanticReviewCandidates,
   new_domain_concept_candidates: newDomainCandidates,
+  block_unannotated: blockUnannotated,
 };
 
 console.log(JSON.stringify(result, null, 2));
